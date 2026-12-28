@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -24,8 +27,24 @@ jobs:
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon --stacktrace
 
-      - name: Upload APK
+      - name: Upload APK (artifact)
         uses: actions/upload-artifact@v4
         with:
           name: apdt-remote-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+
+      # Artifact downloads are served from an Azure blob host the build agent can't
+      # reach, so also commit the APK straight into the repo on its own branch -
+      # that's fetchable over plain git, which already works.
+      - name: Publish APK via git (dist branch)
+        run: |
+          mkdir -p /tmp/apk-out
+          cp app/build/outputs/apk/debug/app-debug.apk /tmp/apk-out/apdt-remote-debug.apk
+          git config user.name "apdt-ci"
+          git config user.email "apdt-ci@users.noreply.github.com"
+          git checkout --orphan dist
+          git rm -rf . >/dev/null 2>&1 || true
+          cp /tmp/apk-out/apdt-remote-debug.apk .
+          git add apdt-remote-debug.apk
+          git commit -m "APK build from ${{ github.sha }}"
+          git push -f origin dist
