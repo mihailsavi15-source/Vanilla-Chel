@@ -13,11 +13,12 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.UUID
 
@@ -32,11 +33,20 @@ enum class ConnectionState {
     DISCONNECTED, SCANNING, CONNECTING, DISCOVERING, CONNECTED
 }
 
+/**
+ * Everything here runs on the main thread: GATT callbacks are delivered there through
+ * [handler], so no state needs locking and [onBytes] sees chunks strictly in order.
+ */
+@SuppressLint("MissingPermission")
+@Suppress("DEPRECATION")
 class ApdtBleManager(private val context: Context) {
 
     companion object {
         private const val TAG = "ApdtBleManager"
         const val DEVICE_NAME = "APDT"
+        private const val SCAN_TIMEOUT_MS = 15_000L
+        private const val CONNECT_TIMEOUT_MS = 20_000L
+        private const val MAX_WRITE_RETRIES = 20
 
         val NUS_SERVICE_UUID: UUID = UUID.fromString("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
         val NUS_RX_CHAR_UUID: UUID = UUID.fromString("6E400002-B5A3-F393-E0A9-E50E24DCCA9E") // app -> device
@@ -44,12 +54,24 @@ class ApdtBleManager(private val context: Context) {
         val CCC_DESCRIPTOR_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     }
 
-    private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-    private val adapter: BluetoothAdapter? = bluetoothManager.adapter
+    /** A new connection is about to deliver data: drop leftovers of the previous one. */
+    var onSessionStart: () -> Unit = {}
+
+    /** Raw bytes from the device, in order and without drops. */
+    var onBytes: (ByteArray) -> Unit = {}
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val adapter: BluetoothAdapter? =
+        (context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
 
     private var gatt: BluetoothGatt? = null
     private var rxChar: BluetoothGattCharacteristic? = null
-    private var txChar: BluetoothGattCharacteristic? = null
+    private var scanCallback: ScanCallback? = null
+    private var discoveryStarted = false
+
+    private val writeQueue = ArrayDeque<ByteArray>()
+    private var writeInFlight = false
+    private var writeRetries = 0
 
     private val _state = MutableStateFlow(ConnectionState.DISCONNECTED)
     val state: StateFlow<ConnectionState> = _state.asStateFlow()
@@ -57,173 +79,190 @@ class ApdtBleManager(private val context: Context) {
     private val _statusText = MutableStateFlow("Not connected")
     val statusText: StateFlow<String> = _statusText.asStateFlow()
 
-    // Raw bytes received from the TX characteristic, in order. ScreenProtocol consumes this.
-    private val _incomingBytes = MutableSharedFlow<ByteArray>(extraBufferCapacity = 256)
-    val incomingBytes = _incomingBytes.asSharedFlow()
+    private val timeout = Runnable {
+        close(
+            if (_state.value == ConnectionState.SCANNING)
+                "APDT not found - turn on \"Remote (phone)\" on the device"
+            else "Connection timed out, try again"
+        )
+    }
 
-    private var writeQueue = ArrayDeque<ByteArray>()
-    private var writeInFlight = false
-
-    @SuppressLint("MissingPermission")
     fun startScanAndConnect() {
-        val adapter = adapter
-        if (adapter == null || !adapter.isEnabled) {
+        close("Not connected")
+        val scanner = adapter?.takeIf { it.isEnabled }?.bluetoothLeScanner
+        if (scanner == null) {
             _statusText.value = "Bluetooth is off"
             return
         }
-        disconnect()
-        _state.value = ConnectionState.SCANNING
-        _statusText.value = "Scanning for \"$DEVICE_NAME\"..."
-
-        val scanner = adapter.bluetoothLeScanner ?: run {
-            _statusText.value = "BLE scanner unavailable"
-            _state.value = ConnectionState.DISCONNECTED
-            return
-        }
-        val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .build()
-
-        scanner.startScan(null, settings, object : ScanCallback() {
+        val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
-                val name = try {
-                    result.scanRecord?.deviceName ?: result.device.name
-                } catch (se: SecurityException) {
-                    null
-                }
+                // Results already queued when the scan was stopped still arrive here.
+                if (scanCallback !== this) return
+                val name = result.scanRecord?.deviceName ?: result.device.name
                 if (name == DEVICE_NAME) {
-                    scanner.stopScan(this)
+                    stopScan()
                     connectTo(result.device)
                 }
             }
 
             override fun onScanFailed(errorCode: Int) {
-                _statusText.value = "Scan failed ($errorCode)"
-                _state.value = ConnectionState.DISCONNECTED
+                if (scanCallback === this) close("Scan failed ($errorCode)")
             }
-        })
+        }
+        scanCallback = callback
+        _state.value = ConnectionState.SCANNING
+        _statusText.value = "Scanning for \"$DEVICE_NAME\"..."
+        handler.postDelayed(timeout, SCAN_TIMEOUT_MS)
+        scanner.startScan(
+            null,
+            ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
+            callback
+        )
     }
 
-    @SuppressLint("MissingPermission")
+    fun disconnect() = close("Not connected")
+
+    fun showStatus(text: String) {
+        _statusText.value = text
+    }
+
+    private fun stopScan() {
+        val callback = scanCallback ?: return
+        scanCallback = null
+        // Null when Bluetooth was switched off meanwhile; the scan is gone then anyway.
+        adapter?.takeIf { it.isEnabled }?.bluetoothLeScanner?.stopScan(callback)
+    }
+
     private fun connectTo(device: BluetoothDevice) {
         _state.value = ConnectionState.CONNECTING
         _statusText.value = "Connecting..."
-        gatt = device.connectGatt(context, false, gattCallback)
+        discoveryStarted = false
+        handler.removeCallbacks(timeout)
+        handler.postDelayed(timeout, CONNECT_TIMEOUT_MS)
+        gatt = device.connectGatt(
+            context, false, gattCallback,
+            BluetoothDevice.TRANSPORT_LE, BluetoothDevice.PHY_LE_1M_MASK, handler
+        )
     }
 
-    @SuppressLint("MissingPermission")
-    fun disconnect() {
-        gatt?.disconnect()
-        gatt?.close()
+    /** Releases everything. Android only has a few GATT slots, so every path must end here. */
+    private fun close(reason: String) {
+        handler.removeCallbacksAndMessages(null)
+        stopScan()
+        val old = gatt
         gatt = null
         rxChar = null
-        txChar = null
         writeQueue.clear()
         writeInFlight = false
+        writeRetries = 0
+        old?.disconnect()
+        old?.close()
         _state.value = ConnectionState.DISCONNECTED
-        _statusText.value = "Not connected"
+        _statusText.value = reason
     }
 
     /** Sends one serial-console command line, e.g. "nav select". A trailing '\n' is added. */
     fun sendCommand(command: String) {
-        enqueueWrite((command + "\n").toByteArray(Charsets.US_ASCII))
+        if (_state.value != ConnectionState.CONNECTED) return
+        writeQueue.addLast((command + "\n").toByteArray(Charsets.US_ASCII))
+        pumpWriteQueue()
     }
 
-    @SuppressLint("MissingPermission")
-    private fun enqueueWrite(bytes: ByteArray) {
-        val rx = rxChar ?: return
+    private fun pumpWriteQueue() {
         val g = gatt ?: return
-        writeQueue.addLast(bytes)
-        pumpWriteQueue(g, rx)
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun pumpWriteQueue(g: BluetoothGatt, rx: BluetoothGattCharacteristic) {
+        val rx = rxChar ?: return
         if (writeInFlight) return
-        val next = writeQueue.removeFirstOrNull() ?: return
-        writeInFlight = true
+        val next = writeQueue.firstOrNull() ?: return
         rx.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         rx.value = next
-        val ok = g.writeCharacteristic(rx)
-        if (!ok) {
-            writeInFlight = false
-            Log.w(TAG, "writeCharacteristic failed to start")
+        if (g.writeCharacteristic(rx)) {
+            writeInFlight = true
+            writeRetries = 0
+            writeQueue.removeFirst()
+        } else if (writeRetries++ < MAX_WRITE_RETRIES) {
+            handler.postDelayed({ pumpWriteQueue() }, 25) // stack busy, keep the command
+        } else {
+            Log.w(TAG, "Dropping a command, the stack stays busy")
+            writeRetries = 0
+            writeQueue.removeFirst()
         }
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
-        @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
+            if (g !== gatt) return
+            if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                 _state.value = ConnectionState.DISCOVERING
                 _statusText.value = "Discovering services..."
-                g.requestMtu(247)
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                _state.value = ConnectionState.DISCONNECTED
-                _statusText.value = "Disconnected"
+                if (!g.requestMtu(247)) discover(g)
+            } else {
+                close(
+                    if (_state.value == ConnectionState.CONNECTED) "Connection lost"
+                    else "Couldn't connect ($status), try again"
+                )
             }
         }
 
-        @SuppressLint("MissingPermission")
+        // Can fire more than once: either side may start the MTU exchange.
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
-            g.discoverServices()
+            if (g === gatt) discover(g)
         }
 
-        @SuppressLint("MissingPermission")
+        private fun discover(g: BluetoothGatt) {
+            if (discoveryStarted) return
+            discoveryStarted = true
+            if (!g.discoverServices()) close("Couldn't read the device's services")
+        }
+
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (g !== gatt) return
             val service = g.getService(NUS_SERVICE_UUID)
-            if (service == null) {
-                _statusText.value = "APDT's Remote service not found - open \"Remote (phone)\" in the Bluetooth menu on the device first"
-                disconnect()
+            val rx = service?.getCharacteristic(NUS_RX_CHAR_UUID)
+            val tx = service?.getCharacteristic(NUS_TX_CHAR_UUID)
+            val cccd = tx?.getDescriptor(CCC_DESCRIPTOR_UUID)
+            if (rx == null || tx == null || cccd == null) {
+                close("Remote service not found - restart \"Remote (phone)\" on the device")
                 return
             }
-            rxChar = service.getCharacteristic(NUS_RX_CHAR_UUID)
-            txChar = service.getCharacteristic(NUS_TX_CHAR_UUID)
-            val tx = txChar
-            if (tx != null) {
-                g.setCharacteristicNotification(tx, true)
-                val cccd = tx.getDescriptor(CCC_DESCRIPTOR_UUID)
-                if (cccd != null) {
-                    cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    g.writeDescriptor(cccd)
-                }
+            rxChar = rx
+            onSessionStart()
+            g.setCharacteristicNotification(tx, true)
+            cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            if (!g.writeDescriptor(cccd)) close("Couldn't subscribe to the screen stream")
+        }
+
+        // Only now is the link usable: GATT runs one operation at a time, a command sent
+        // before this would have been refused.
+        override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            if (g !== gatt || descriptor.uuid != CCC_DESCRIPTOR_UUID) return
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                close("Couldn't subscribe to the screen stream ($status)")
+                return
             }
+            handler.removeCallbacks(timeout)
             _state.value = ConnectionState.CONNECTED
             _statusText.value = "Connected"
         }
 
-        @SuppressLint("MissingPermission")
-        override fun onCharacteristicWrite(
-            g: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic,
-            status: Int
-        ) {
+        override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            if (g !== gatt) return
             writeInFlight = false
-            val rx = rxChar
-            if (rx != null) pumpWriteQueue(g, rx)
+            pumpWriteQueue()
         }
 
-        // API 33+ path.
+        // API 33+
         override fun onCharacteristicChanged(
-            g: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic,
-            value: ByteArray
+            g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray
         ) {
-            if (characteristic.uuid == NUS_TX_CHAR_UUID) {
-                _incomingBytes.tryEmit(value)
-            }
+            if (g === gatt && characteristic.uuid == NUS_TX_CHAR_UUID) onBytes(value)
         }
 
-        // Pre-API 33 path (deprecated, but still the only one called on those OS versions).
-        @Suppress("DEPRECATION")
-        @SuppressLint("MissingPermission")
-        override fun onCharacteristicChanged(
-            g: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic
-        ) {
-            if (characteristic.uuid == NUS_TX_CHAR_UUID) {
-                characteristic.value?.let { _incomingBytes.tryEmit(it) }
-            }
+        // Older versions only call this one.
+        @Deprecated("Deprecated in Java")
+        override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
+            val value = characteristic.value ?: return
+            if (g === gatt && characteristic.uuid == NUS_TX_CHAR_UUID) onBytes(value.copyOf())
         }
     }
 }

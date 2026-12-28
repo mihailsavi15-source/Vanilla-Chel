@@ -2,7 +2,6 @@ package com.apdt.remote
 
 import android.Manifest
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -11,7 +10,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -20,28 +18,28 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.lifecycleScope
 import com.apdt.remote.ble.ApdtBleManager
 import com.apdt.remote.ble.ConnectionState
 import com.apdt.remote.protocol.PacketReassembler
@@ -52,7 +50,7 @@ import com.apdt.remote.ui.theme.ApdtBackground
 import com.apdt.remote.ui.theme.ApdtGlassBorder
 import com.apdt.remote.ui.theme.ApdtGlassSurface
 import com.apdt.remote.ui.theme.ApdtRemoteTheme
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
 
@@ -70,7 +68,8 @@ class MainActivity : ComponentActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
-        if (results.values.all { it }) ble.startScanAndConnect()
+        if (results.isNotEmpty() && results.values.all { it }) ble.startScanAndConnect()
+        else ble.showStatus("Bluetooth permission denied - allow it in the app's settings")
     }
 
     private fun hasAllPermissions(): Boolean =
@@ -82,10 +81,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         ble = ApdtBleManager(applicationContext)
         reassembler = PacketReassembler { packet -> renderer.handlePacket(packet) }
-
-        lifecycleScope.launch {
-            ble.incomingBytes.collect { bytes -> reassembler.feed(bytes) }
+        ble.onSessionStart = {
+            reassembler.reset()
+            renderer.clear()
         }
+        ble.onBytes = reassembler::feed
 
         setContent {
             ApdtRemoteTheme {
@@ -124,6 +124,7 @@ private fun AppScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .verticalScroll(rememberScrollState())
                 .padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -134,7 +135,12 @@ private fun AppScreen(
                 fontWeight = FontWeight.Bold
             )
             Spacer(Modifier.height(4.dp))
-            Text(status, color = ApdtAccent.copy(alpha = 0.75f), fontSize = 13.sp)
+            Text(
+                status,
+                color = ApdtAccent.copy(alpha = 0.75f),
+                fontSize = 13.sp,
+                textAlign = TextAlign.Center
+            )
             Spacer(Modifier.height(16.dp))
 
             ScreenMirror(renderer, modifier = Modifier.fillMaxWidth())
@@ -149,7 +155,10 @@ private fun AppScreen(
                     ) { Text("Connect to APDT", color = ApdtBackground) }
                 }
                 ConnectionState.SCANNING, ConnectionState.CONNECTING, ConnectionState.DISCOVERING -> {
-                    Text("...", color = ApdtAccent)
+                    Button(
+                        onClick = onDisconnectClick,
+                        colors = ButtonDefaults.buttonColors(containerColor = ApdtGlassSurface)
+                    ) { Text("Cancel", color = ApdtAccent) }
                 }
                 ConnectionState.CONNECTED -> {
                     DPad(onNav = onNav, modifier = Modifier.fillMaxWidth())
@@ -166,36 +175,33 @@ private fun AppScreen(
 
 @Composable
 private fun ScreenMirror(renderer: ScreenRenderer, modifier: Modifier = Modifier) {
-    // ScreenRenderer mutates its bitmap in place and bumps `generation`; re-reading
-    // generation here is what drives recomposition each time a new draw op lands.
-    var gen by remember { mutableLongStateOf(-1L) }
-    // Poll on the compose clock instead of a Flow: the renderer already lives on the
-    // BLE callback thread and recomposition only needs "did anything change".
-    androidx.compose.runtime.LaunchedEffect(Unit) {
+    // The renderer paints into its bitmap in place, which Compose can't see. Polling its
+    // counter caps redraws at ~30 fps however many packets arrive in between.
+    var generation by remember { mutableLongStateOf(renderer.generation) }
+    LaunchedEffect(renderer) {
         while (true) {
-            if (gen != renderer.generation) gen = renderer.generation
-            kotlinx.coroutines.delay(33)
+            generation = renderer.generation
+            delay(33)
         }
     }
 
-    val bitmap: Bitmap = renderer.bitmap
-    val aspect = bitmap.width.toFloat() / bitmap.height.toFloat()
+    // Keyed on generation: reading it here is what makes the picture update.
+    val image = remember(generation) { renderer.bitmap.asImageBitmap() }
 
     Box(
         modifier = modifier
-            .aspectRatio(if (aspect.isFinite() && aspect > 0f) aspect else 16f / 9f)
             .background(ApdtGlassSurface, RoundedCornerShape(20.dp))
             .border(2.dp, ApdtGlassBorder, RoundedCornerShape(20.dp))
             .padding(8.dp),
         contentAlignment = Alignment.Center
     ) {
         Image(
-            bitmap = bitmap.asImageBitmap(),
+            bitmap = image,
             contentDescription = "T-Embed screen",
-            filterQuality = FilterQuality.None,
+            filterQuality = FilterQuality.Medium,
             modifier = Modifier
                 .fillMaxWidth()
-                .aspectRatio(aspect.takeIf { it.isFinite() && it > 0f } ?: (16f / 9f))
+                .aspectRatio(image.width.toFloat() / image.height)
         )
     }
 }

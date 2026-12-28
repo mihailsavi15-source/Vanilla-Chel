@@ -29,7 +29,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.apdt.remote.ui.theme.ApdtAccent
 import com.apdt.remote.ui.theme.ApdtDanger
-import com.apdt.remote.ui.theme.ApdtGlassBorder
 import com.apdt.remote.ui.theme.ApdtGlassSurface
 
 /**
@@ -110,9 +109,9 @@ fun DPad(onNav: (String) -> Unit, modifier: Modifier = Modifier) {
             horizontalArrangement = Arrangement.SpaceEvenly
         ) {
             GlassButton(
-                label = "PrevPage",
+                label = "«",
                 modifier = Modifier.size(56.dp),
-                accent = ApdtGlassBorder
+                accent = ApdtAccent
             ) { onNav("prevpage") }
 
             GlassButton(
@@ -123,9 +122,9 @@ fun DPad(onNav: (String) -> Unit, modifier: Modifier = Modifier) {
             ) { onNav("esc") }
 
             GlassButton(
-                label = "NextPage",
+                label = "»",
                 modifier = Modifier.size(56.dp),
-                accent = ApdtGlassBorder
+                accent = ApdtAccent
             ) { onNav("nextpage") }
         }
     }
