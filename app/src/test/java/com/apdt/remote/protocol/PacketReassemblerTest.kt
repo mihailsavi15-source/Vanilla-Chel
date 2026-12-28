@@ -36,3 +36,24 @@ class PacketReassemblerTest {
         assertArrayEquals(fill, out[0])
     }
 }
+
+class PacketReassemblerConsoleTest {
+    private fun bytes(vararg v: Int) = ByteArray(v.size) { v[it].toByte() }
+    private val fill = bytes(0xAA, 5, 0, 0xFF, 0xFF)
+
+    @Test
+    fun separatesConsoleTextFromPackets() {
+        val packets = mutableListOf<ByteArray>()
+        val console = StringBuilder()
+        val r = PacketReassembler { packets += it }
+        r.onConsole = { console.append(String(it, Charsets.US_ASCII)) }
+
+        // A draw packet, then a device reply line, then another packet - all interleaved
+        // in one TX stream the way the firmware actually sends them.
+        val stream = fill + "BPUT ACK 4096\n".toByteArray() + fill + "# ".toByteArray()
+        for (chunk in stream.toList().chunked(3)) r.feed(chunk.toByteArray())
+
+        assertEquals(2, packets.size)
+        assertEquals("BPUT ACK 4096\n# ", console.toString())
+    }
+}

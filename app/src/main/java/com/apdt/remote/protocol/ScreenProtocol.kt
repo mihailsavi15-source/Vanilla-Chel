@@ -273,6 +273,9 @@ private class PacketReader(private val data: ByteArray, private var pos: Int) {
 class PacketReassembler(private val onPacket: (ByteArray) -> Unit) {
     private var buffer = ByteArray(0)
 
+    /** Plain-text bytes interleaved with the draw packets (CLI echoes, command replies). */
+    var onConsole: (ByteArray) -> Unit = {}
+
     fun reset() {
         buffer = ByteArray(0)
     }
@@ -284,16 +287,20 @@ class PacketReassembler(private val onPacket: (ByteArray) -> Unit) {
         while (true) {
             val headerIdx = buffer.indexOfFirst { (it.toInt() and 0xFF) == HEADER }
             if (headerIdx < 0) {
+                // No packet start anywhere: it is all console text.
+                if (buffer.isNotEmpty()) onConsole(buffer)
                 buffer = ByteArray(0)
                 return
             }
             if (headerIdx > 0) {
+                onConsole(buffer.copyOfRange(0, headerIdx)) // text before the packet
                 buffer = buffer.copyOfRange(headerIdx, buffer.size)
             }
             if (buffer.size < 3) return // need the size and opcode bytes
             val size = buffer[1].toInt() and 0xFF
             if (size !in 5..MAX_PACKET || !isOpcode(buffer[2].toInt() and 0xFF)) {
-                // Malformed; drop this header byte and resync on the next one.
+                // Not a real packet after all; treat this byte as text and resync.
+                onConsole(buffer.copyOfRange(0, 1))
                 buffer = buffer.copyOfRange(1, buffer.size)
                 continue
             }

@@ -69,6 +69,10 @@ class ApdtBleManager(private val context: Context) {
     private var scanCallback: ScanCallback? = null
     private var discoveryStarted = false
 
+    /** Usable ATT payload after the 3-byte write header. Updated once MTU is negotiated. */
+    @Volatile var negotiatedMtu = 23
+        private set
+
     private val writeQueue = ArrayDeque<ByteArray>()
     private var writeInFlight = false
     private var writeRetries = 0
@@ -152,6 +156,7 @@ class ApdtBleManager(private val context: Context) {
         val old = gatt
         gatt = null
         rxChar = null
+        negotiatedMtu = 23
         writeQueue.clear()
         writeInFlight = false
         writeRetries = 0
@@ -166,6 +171,29 @@ class ApdtBleManager(private val context: Context) {
         if (_state.value != ConnectionState.CONNECTED) return
         writeQueue.addLast((command + "\n").toByteArray(Charsets.US_ASCII))
         pumpWriteQueue()
+    }
+
+    /** Largest single BLE write payload; a longer line is split across several writes. */
+    fun maxLinePayload(): Int = (negotiatedMtu - 3).coerceAtLeast(20)
+
+    /**
+     * Sends one newline-terminated line of any length, fragmenting it into MTU-sized
+     * writes. The device accumulates fragments until the '\n', so the line arrives whole.
+     * Posted to the BLE handler so the write queue is only ever touched on one thread.
+     */
+    fun sendLine(line: String) {
+        val bytes = (line + "\n").toByteArray(Charsets.US_ASCII)
+        val frag = maxLinePayload()
+        handler.post {
+            if (_state.value != ConnectionState.CONNECTED) return@post
+            var off = 0
+            while (off < bytes.size) {
+                val n = minOf(frag, bytes.size - off)
+                writeQueue.addLast(bytes.copyOfRange(off, off + n))
+                off += n
+            }
+            pumpWriteQueue()
+        }
     }
 
     private fun pumpWriteQueue() {
@@ -205,7 +233,9 @@ class ApdtBleManager(private val context: Context) {
 
         // Can fire more than once: either side may start the MTU exchange.
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
-            if (g === gatt) discover(g)
+            if (g !== gatt) return
+            if (status == BluetoothGatt.GATT_SUCCESS && mtu >= 23) negotiatedMtu = mtu
+            discover(g)
         }
 
         private fun discover(g: BluetoothGatt) {
