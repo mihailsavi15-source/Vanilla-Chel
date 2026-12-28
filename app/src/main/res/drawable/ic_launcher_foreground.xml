@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- APDT whale mascot, simplified -->
+    <path
+        android:fillColor="#4FD8EB"
+        android:pathData="M30,60 C30,44 42,34 58,34 C74,34 84,44 84,56 C84,58 83,60 81,61 L86,66 L76,66 C73,70 66,73 58,73 C42,73 30,76 36,64 C32,64 30,62 30,60 Z" />
+    <path
+        android:fillColor="#0A1418"
+        android:pathData="M66,46 a4,4 0 1,1 0.1,0 Z" />
+</vector>
